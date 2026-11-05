@@ -1,0 +1,12 @@
+[1m[36m[*][0m Nmap scan report for [33mdc01.acme-corp.com[0m ([31m10.10.5.23[0m)
+[32m[+][0m Host is up (0.00042s latency). MAC Address: [33m00:0C:29:AB:CD:EF[0m (VMware)
+[32m[+][0m 445/tcp open  microsoft-ds
+[36m[*][0m Authenticating as [33mACME\jsmith[0m to \\FILESRV02\deploy
+[36m[*][0m smb creds: username=jsmith password=Sup3rS3cret!2024
+[32m[+][0m external gateway [34m203.0.113.47[0m, client subnet [34m10.10.0.0/16[0m
+[31m[!][0m Dumped NTLM hashes from [33mEXCH2019[0m:
+Administrator:500:aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0:::
+svc_backup:1103:aad3b435b51404eeaad3b435b51404ee:e19ccf75ee54e06b06a5907af13cef42:::
+[36m[*][0m pivoting to [33mWIN10-FIN03.acme-corp.com[0m via [34m10.10.5.88[0m
+[36m[*][0m contact: jane.doe@acme-corp.com / support ticket for Globex Industries
+[32m[+][0m API token: api_key=AKIAIOSFODNN7EXAMPLE  bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_abc123

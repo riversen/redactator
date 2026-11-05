@@ -1,0 +1,15 @@
+{
+  "client_names": ["Globex Industries", "Globex"],
+  "hostnames": ["FILESRV02", "EXCH2019", "WIN10-FIN03"],
+  "usernames": ["svc_backup", "svc_sql"],
+  "domains": ["acme-corp.com"],
+  "extra_terms": ["Project Zeus"],
+  "allow": ["VMware", "microsoft-ds"],
+  "disabled": [],
+  "llm": {
+    "enabled": true,
+    "url": "http://localhost:3000",
+    "model": "gpt-oss:20b",
+    "aggressive": false
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "target": "dc01.acme-corp.com",
+  "ip": "10.10.5.23",
+  "credentials": [
+    {"user": "jsmith", "password": "Sup3rS3cret!2024", "domain": "ACME"},
+    {"user": "svc_backup", "nthash": "e19ccf75ee54e06b06a5907af13cef42"}
+  ],
+  "client": "Globex Industries",
+  "notes": "external 203.0.113.47 reachable; café staff mailbox józef@acme-corp.com"
+}
