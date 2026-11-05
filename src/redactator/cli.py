@@ -14,7 +14,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, engine
+from . import __version__, engine, suggest
 from .config import Config
 from .llm import LLMClient
 from .vault import Vault
@@ -55,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--redact", nargs=2, metavar=("INPUT", "OUTPUT"), help="redact INPUT into OUTPUT")
     mode.add_argument("--unredact", nargs=2, metavar=("INPUT", "OUTPUT"), help="restore originals from INPUT into OUTPUT")
+    mode.add_argument("--suggest-config", metavar="INPUT", dest="suggest_config",
+                      help="interactively build/extend a config with LLM-suggested terms from INPUT")
 
     p.add_argument("--vault", metavar="PATH", help="vault file (default: user cache)")
     p.add_argument("--config", metavar="PATH", help="JSON or TOML config with client names etc.")
@@ -68,13 +70,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--disable", metavar="CATS", help="comma-separated categories to skip (e.g. uuid,ccard)")
     p.add_argument("--stats", action="store_true", help="print a per-category summary")
+    p.add_argument("-y", "--yes", action="store_true", help="accept all suggestions without prompting (suggest-config)")
     p.add_argument("-q", "--quiet", action="store_true", help="suppress informational output on stderr")
     p.add_argument("--version", action="version", version=f"redactator {__version__}")
     return p
 
 
 def _make_config(args) -> Config:
-    config = Config.load(args.config) if args.config else Config()
+    config = Config.load(args.config) if (args.config and Path(args.config).exists()) else Config()
     config.apply_env()
     if args.no_llm:
         config.llm_enabled = False
@@ -93,13 +96,22 @@ def _make_config(args) -> Config:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    config = _make_config(args)
+    if args.config and args.suggest_config is None and not Path(args.config).exists():
+        _eprint(f"redactor: error: config not found: {args.config}")
+        return 2
+    try:
+        config = _make_config(args)
+    except ValueError as exc:  # malformed JSON/TOML config
+        _eprint(f"redactor: error: could not parse config {args.config}: {exc}")
+        return 2
     vault_path = Path(args.vault) if args.vault else default_vault_path()
 
     try:
         if args.redact:
             return _do_redact(args, config, vault_path)
-        return _do_unredact(args, config, vault_path)
+        if args.unredact:
+            return _do_unredact(args, config, vault_path)
+        return _do_suggest(args, config)
     except FileNotFoundError as exc:
         _eprint(f"redactor: error: {exc}")
         return 2
@@ -139,4 +151,93 @@ def _do_unredact(args, config: Config, vault_path: Path) -> int:
     _write(out_path, restored)
     if not args.quiet:
         _eprint(f"restored {count} placeholder(s) into {out_path}")
+    return 0
+
+
+def _open_tty():
+    try:
+        return open("/dev/tty", "r+", encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _do_suggest(args, config: Config) -> int:
+    text = _read(args.suggest_config)
+    cfg_path = Path(args.config) if args.config else Path("redactator.config.json")
+    if cfg_path.suffix.lower() == ".toml":
+        _eprint("redactor: error: suggest-config writes JSON; pass a .json path via --config")
+        return 2
+
+    try:
+        existing = suggest.load_config_dict(cfg_path)
+    except ValueError as exc:
+        _eprint(f"redactor: error: could not parse config {cfg_path}: {exc}")
+        return 2
+    existing_lower = suggest.existing_terms_lower(existing)
+
+    llm = LLMClient(config) if config.llm_enabled else None
+    if llm is None and not args.quiet:
+        _eprint("note: --no-llm set; suggestions will be pattern-based only (host-like tokens)")
+
+    res = suggest.collect_suggestions(text, existing_lower, llm, aggressive=config.llm_aggressive)
+    items = res.items
+    if config.llm_enabled and not args.quiet:
+        if res.llm_error:
+            _eprint(f"note: LLM unavailable ({res.llm_error}); showing pattern-based candidates only")
+        elif res.used_fallback:
+            _eprint("note: LLM returned no suggestions; showing pattern-based candidates only")
+        if res.truncated:
+            _eprint(f"note: large input - only the first {suggest.MAX_LLM_CHUNKS} chunk(s) were scanned by the LLM")
+
+    if not items:
+        if not args.quiet:
+            extra = " (all candidates already in config)" if existing_lower else ""
+            _eprint("no new terms suggested" + extra)
+        return 0
+
+    if args.yes:
+        accepted: dict[str, list[str]] = {}
+        for it in items:
+            accepted.setdefault(it.cat_key, [])
+            if it.term not in accepted[it.cat_key]:
+                accepted[it.cat_key].append(it.term)
+    else:
+        tty = _open_tty()
+        if tty is None:
+            if not args.quiet:
+                _eprint(f"{len(items)} term(s) suggested but no terminal is available for review:")
+                for it in items:
+                    _eprint(f"  [{it.category}] {it.term}  ({it.count}x)")
+                _eprint("re-run with --yes to accept all, or run in an interactive terminal.")
+            return 0
+
+        def write(line: str) -> None:
+            tty.write(line + "\n")
+            tty.flush()
+
+        def read_line(prompt: str) -> str:
+            tty.write(prompt)
+            tty.flush()
+            return tty.readline()
+
+        try:
+            write(f"Reviewing {len(items)} suggested term(s) for {cfg_path}:")
+            accepted = suggest.interactive_review(items, write, read_line)
+        finally:
+            tty.close()
+
+    total = sum(len(v) for v in accepted.values())
+    if total == 0:
+        if not args.quiet:
+            _eprint("nothing accepted; config unchanged")
+        return 0
+
+    _data, added = suggest.apply_to_config(cfg_path, accepted)
+    if not args.quiet:
+        _eprint(f"added {added} term(s) to {cfg_path} (mode 0600 - contains client-identifying terms)")
+        for key, terms in accepted.items():
+            if terms:
+                _eprint(f"    {key}: {', '.join(terms)}")
+        if args.config is None:
+            _eprint(f"note: redaction does not auto-load this file; pass --config {cfg_path} when you --redact")
     return 0

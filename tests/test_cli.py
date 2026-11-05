@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -50,6 +51,25 @@ class TestCLI(unittest.TestCase):
             out = d / "o.txt"; vault = d / "v.json"
             self.run_cli(["--redact", str(inp), str(out), "--vault", str(vault), "--no-llm", "--disable", "uuid"])
             self.assertIn("550e8400", out.read_text())
+
+    def test_suggest_config_no_llm_yes(self):
+        with TemporaryDirectory() as d:
+            d = Path(d)
+            inp = d / "in.log"; inp.write_text("server DC01-FIN and EXCH2019 box\n")
+            cfg = d / "cfg.json"
+            code, _ = self.run_cli(["--suggest-config", str(inp), "--config", str(cfg), "--no-llm", "--yes"])
+            self.assertEqual(code, 0)
+            data = json.loads(cfg.read_text())
+            self.assertIn("EXCH2019", data.get("hostnames", []))
+            self.assertIn("DC01-FIN", data.get("hostnames", []))
+
+    def test_suggest_config_rejects_toml(self):
+        with TemporaryDirectory() as d:
+            d = Path(d)
+            inp = d / "in.log"; inp.write_text("EXCH2019\n")
+            code, err = self.run_cli(["--suggest-config", str(inp), "--config", str(d / "c.toml"), "--no-llm", "--yes"])
+            self.assertEqual(code, 2)
+            self.assertIn("JSON", err)
 
     def test_reset_starts_fresh_vault(self):
         with TemporaryDirectory() as d:

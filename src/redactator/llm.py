@@ -24,6 +24,20 @@ _ALLOWED = {
 }
 _MAP = {"other": "term", "email": "term"}
 
+_SUGGEST_SYSTEM = (
+    "You are helping an operator build a redaction config for penetration-test "
+    "and IT/terminal logs. From the provided text, identify terms that identify a "
+    "specific client organization, its people, or its internal systems, and that a "
+    "regex-based redactor would likely MISS - for example: company/client names, "
+    "product or project codenames, person or team names, bare (non-FQDN) internal "
+    "hostnames, and distinctive internal domain labels. Do NOT include things a "
+    "regex already handles well: IP addresses, e-mail addresses, MAC addresses, "
+    "obvious hashes or tokens, or full dotted domain names. Only include terms that "
+    "literally appear in the text. Respond with ONLY a JSON array; each element "
+    "{\"term\": the exact substring, \"category\": one of client|hostname|username|"
+    "domain|extra, \"reason\": short why}."
+)
+
 _SYSTEM = (
     "You are a redaction assistant for penetration-test reports and IT/terminal "
     "logs. For each token decide whether it is sensitive information that could "
@@ -93,6 +107,7 @@ class LLMClient:
                 yield url
 
     def _chat(self, payload: dict) -> str | None:
+        self.last_error = None  # reset so a prior failure cannot look current
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.cfg.llm_api_key:
@@ -130,20 +145,34 @@ class LLMClient:
             except (KeyError, TypeError):
                 return None
 
-    def _parse(self, content: str) -> dict[str, dict]:
+    @staticmethod
+    def _first_json_array(content: str):
+        """Return the first well-formed JSON array in *content*, else None.
+
+        Uses raw_decode from each '[' so trailing prose or extra brackets after
+        the array do not invalidate it (a greedy ``\\[.*\\]`` would).
+        """
         text = content.strip()
-        # strip ```json fences if present
         fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
         if fence:
             text = fence.group(1).strip()
-        m = re.search(r"\[.*\]", text, re.DOTALL)
-        if not m:
+        decoder = json.JSONDecoder()
+        i = text.find("[")
+        while i != -1:
+            try:
+                value, _ = decoder.raw_decode(text, i)
+            except ValueError:
+                i = text.find("[", i + 1)
+                continue
+            if isinstance(value, list):
+                return value
+            i = text.find("[", i + 1)
+        return None
+
+    def _parse(self, content: str) -> dict[str, dict]:
+        arr = self._first_json_array(content)
+        if arr is None:
             self.last_error = "no JSON array in model output"
-            return {}
-        try:
-            arr = json.loads(m.group(0))
-        except ValueError as exc:
-            self.last_error = f"bad JSON: {exc}"
             return {}
         out: dict[str, dict] = {}
         for el in arr:
@@ -157,4 +186,49 @@ class LLMClient:
             if cat == "none":
                 cat = "term"
             out[str(el["token"])] = {"sensitive": sensitive, "category": cat}
+        return out
+
+
+    # -- term suggestion (interactive config building) --------------------
+    def suggest_terms(self, chunks: list[str]) -> list[dict]:
+        """Ask the model to propose redaction terms from text chunks.
+
+        Returns a list of ``{term, category, reason}`` dicts (possibly with
+        duplicates across chunks). Fail-soft: chunks that error are skipped and
+        :attr:`last_error` is set.
+        """
+        out: list[dict] = []
+        responded = False
+        for chunk in chunks:
+            payload = {
+                "model": self.cfg.llm_model,
+                "messages": [
+                    {"role": "system", "content": _SUGGEST_SYSTEM},
+                    {"role": "user", "content": "Extract terms from this text:\n\n" + chunk},
+                ],
+                "temperature": 0,
+                "stream": False,
+            }
+            content = self._chat(payload)
+            if content is None:
+                if not responded:
+                    break  # server unreachable - don't retry it for every chunk
+                continue
+            responded = True
+            out.extend(self._extract_terms(content))
+        return out
+
+    @staticmethod
+    def _extract_terms(content: str) -> list[dict]:
+        arr = LLMClient._first_json_array(content)
+        if arr is None:
+            return []
+        out: list[dict] = []
+        for el in arr:
+            if isinstance(el, dict) and el.get("term"):
+                out.append({
+                    "term": str(el["term"]),
+                    "category": str(el.get("category", "extra")).lower(),
+                    "reason": str(el.get("reason", "")),
+                })
         return out

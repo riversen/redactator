@@ -147,6 +147,17 @@ STOPWORDS: frozenset[str] = frozenset({
     "also", "been", "were", "more", "over", "only", "such", "most", "must",
 })
 
+# Generic technical acronyms used ONLY to cut noise from LLM candidate
+# extraction and pattern-based config suggestions. Deliberately NOT in
+# ALLOWLIST: ALLOWLIST suppresses redaction, and several of these (nat, mac,
+# soc, iam, ...) are plausible real usernames/hostnames that must still redact.
+COMMON_ACRONYMS: frozenset[str] = frozenset({
+    "api", "mac", "url", "uri", "ssl", "tls", "cpu", "ram", "gpu", "cidr",
+    "vlan", "mtu", "ttl", "sql", "csv", "xml", "yaml", "html", "css", "pdf",
+    "cve", "cvss", "waf", "edr", "siem", "soc", "iam", "mfa", "otp", "jwt",
+    "saml", "oauth", "dmz", "nat", "acl", "gpo", "spn", "upn", "vpn", "wan",
+})
+
 # ---------------------------------------------------------------------------
 # LLM defaults (local OpenWebUI, OpenAI-compatible endpoint)
 # ---------------------------------------------------------------------------

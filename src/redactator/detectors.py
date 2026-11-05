@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .constants import ALLOWLIST, FILE_EXTS, STOPWORDS, TLDS
+from .constants import ALLOWLIST, COMMON_ACRONYMS, FILE_EXTS, STOPWORDS, TLDS
 
 CONFIG_PRIORITY = 82
 LLM_PRIORITY = 20
@@ -349,7 +349,7 @@ def llm_candidates(text: str, taken: list[tuple[int, int]], config, aggressive: 
 
     def consider(token: str, s: int, e: int) -> None:
         low = token.lower()
-        if low in allow or low in STOPWORDS:
+        if low in allow or low in STOPWORDS or low in COMMON_ACRONYMS:
             return
         if len(token) < 3:
             return

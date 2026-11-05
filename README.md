@@ -131,6 +131,36 @@ Same input + same vault always produce the same placeholders.
 
 See `examples/config.example.json`.
 
+## Building a config interactively
+
+You don't have to write the config by hand. `--suggest-config` reads a log and
+uses the local LLM to propose terms a regex would miss (client/company names,
+project codenames, person names, bare internal hostnames), verifies each one
+actually appears in the text, then lets you review them:
+
+```bash
+redactor --suggest-config engagement.log --config engagement.json
+```
+
+For each suggestion you get `[Y]es / [n]o / [c]ategory / [a]ll / [q]uit`
+(Enter accepts). `[c]` lets you move a term to a different bucket, including
+`allow` (never redact). Accepted terms are merged into `engagement.json`
+(created if absent, existing terms preserved, written mode `0600` because the
+list itself is client-identifying). Run it again later and only genuinely new
+terms are offered.
+
+Non-interactive and offline options:
+
+```bash
+redactor --suggest-config engagement.log --config engagement.json --yes   # accept all
+redactor --suggest-config engagement.log --config engagement.json --no-llm # pattern fallback
+```
+
+With `--no-llm` (or if the model is unreachable) it falls back to pattern-based
+candidates: host-like tokens the regex layer did not already catch. That is
+deliberately conservative - it skips hashes, keys and already-detected values -
+so the LLM is where the real discovery of names happens.
+
 ## The vault
 
 The mapping lives in a vault file (default
