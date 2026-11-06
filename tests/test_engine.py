@@ -119,12 +119,36 @@ class TestEngine(unittest.TestCase):
 
     def test_default_accounts_not_redacted(self):
         text = ("Administrator:500:aad3b435b51404eeaad3b435b51404ee:"
-                "31d6cfe0d16ae931b73c59d7e0c089c0:::\n"
+                "e19ccf75ee54e06b06a5907af13cef42:::\n"
                 "pivot via ACME\\jdoe next\n")
         res, back, _, _ = rt(text)
-        self.assertIn("Administrator", res.text)                       # built-in kept
-        self.assertNotIn("31d6cfe0d16ae931b73c59d7e0c089c0", res.text)  # hash redacted
-        self.assertNotIn("jdoe", res.text)                             # real user redacted
+        self.assertIn("Administrator", res.text)                        # built-in kept
+        self.assertIn("aad3b435b51404eeaad3b435b51404ee", res.text)      # blank LM kept
+        self.assertNotIn("e19ccf75ee54e06b06a5907af13cef42", res.text)   # real hash redacted
+        self.assertNotIn("jdoe", res.text)                              # real user redacted
+        self.assertEqual(back, text)
+
+    def test_internal_external_ip_distinct(self):
+        text = "internal 10.1.1.1 external 203.0.113.50 ok"
+        res, back, _, _ = rt(text)
+        toks = res.text.split()
+        self.assertTrue(toks[1].startswith("10."))             # internal looks internal
+        self.assertFalse(toks[3].startswith("10."))            # external does not
+        self.assertNotEqual(toks[1].split(".")[:2], toks[3].split(".")[:2])
+        self.assertEqual(back, text)
+
+    def test_ipv6_roundtrip_internal_external(self):
+        text = "ula fc00::1234 global 2606:4700::1111 end"
+        res, back, _, _ = rt(text)
+        self.assertNotIn("fc00::1234", res.text)
+        self.assertNotIn("2606:4700::1111", res.text)
+        self.assertEqual(back, text)
+
+    def test_well_known_hash_preserved_roundtrip(self):
+        text = "u:1103:aad3b435b51404eeaad3b435b51404ee:e19ccf75ee54e06b06a5907af13cef42:::"
+        res, back, _, _ = rt(text)
+        self.assertIn("aad3b435b51404eeaad3b435b51404ee", res.text)     # blank LM kept
+        self.assertNotIn("e19ccf75ee54e06b06a5907af13cef42", res.text)  # real hash redacted
         self.assertEqual(back, text)
 
     def test_llm_flags_hostname(self):

@@ -20,7 +20,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .constants import ALLOWLIST, COMMON_ACRONYMS, DEFAULT_ACCOUNTS, FILE_EXTS, STOPWORDS, TLDS
+from .constants import (
+    ALLOWLIST, COMMON_ACRONYMS, DEFAULT_ACCOUNTS, DEFAULT_HASHES, FILE_EXTS, STOPWORDS, TLDS,
+)
 
 CONFIG_PRIORITY = 82
 LLM_PRIORITY = 20
@@ -113,7 +115,7 @@ RE_SHADOW = re.compile(
     r"^(?P<user>[A-Za-z0-9._-]+):(?P<hash>\$[0-9a-zA-Z][^:\s]{3,}):",
     re.MULTILINE,
 )
-RE_LMNT = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}:[0-9a-fA-F]{32}(?![0-9a-fA-F])")
+RE_LMNT = re.compile(r"(?<![0-9a-fA-F])(?P<lm>[0-9a-fA-F]{32}):(?P<nt>[0-9a-fA-F]{32})(?![0-9a-fA-F])")
 RE_HASH_KW = re.compile(
     r"(?i)\b(?:ntlm|nthash|nt[-_ ]?hash|lm[-_ ]?hash|lmhash|md5|sha-?1|sha-?256|sha-?512|hash)\b"
     r"[\"\']?\s*[=:]\s*[\"\']?(?P<h>[0-9a-fA-F]{16,128})(?![0-9a-fA-F])"
@@ -205,16 +207,21 @@ def iter_matches(text: str, config) -> list[Match]:
         for m in RE_SECRETSDUMP.finditer(text):
             if enabled("username") and not _is_default_user(m.group("user"), allow):
                 add(*m.span("user"), "username", pr("hash"))
-            add(*m.span("lm"), "hash", pr("hash"))
-            add(*m.span("nt"), "hash", pr("hash"))
+            if m.group("lm").lower() not in DEFAULT_HASHES:
+                add(*m.span("lm"), "hash", pr("hash"))
+            if m.group("nt").lower() not in DEFAULT_HASHES:
+                add(*m.span("nt"), "hash", pr("hash"))
         for m in RE_SHADOW.finditer(text):
             if enabled("username") and not _is_default_user(m.group("user"), allow):
                 add(*m.span("user"), "username", pr("hash"))
             add(*m.span("hash"), "hash", pr("hash"))
         for m in RE_LMNT.finditer(text):
-            add(m.start(), m.end(), "hash", pr("hash"))
+            for grp in ("lm", "nt"):
+                if m.group(grp).lower() not in DEFAULT_HASHES:
+                    add(*m.span(grp), "hash", pr("hash"))
         for m in RE_HASH_KW.finditer(text):
-            add(*m.span("h"), "hash", pr("hash"))
+            if m.group("h").lower() not in DEFAULT_HASHES:
+                add(*m.span("h"), "hash", pr("hash"))
     if enabled("awskey"):
         for m in RE_AWSKEY.finditer(text):
             add(m.start(), m.end(), "awskey", pr("awskey"))

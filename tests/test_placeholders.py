@@ -18,6 +18,19 @@ class TestPlaceholders(unittest.TestCase):
         self.assertTrue(ipaddress.ip_address(pub))
         self.assertTrue(ipaddress.ip_address(prv).is_private)
 
+    def test_ipv4_internal_external_distinct(self):
+        intern = ph.generate("ipv4", "10.1.2.3", 0)
+        extern = ph.generate("ipv4", "8.8.8.8", 0)
+        self.assertTrue(intern.startswith("10."))
+        self.assertFalse(extern.startswith("10."))
+        self.assertNotEqual(intern.split(".")[:2], extern.split(".")[:2])
+
+    def test_ipv6_internal_external_distinct(self):
+        intern = ph.generate("ipv6", "fc00::1", 0)
+        extern = ph.generate("ipv6", "2606:4700::1111", 0)
+        self.assertTrue(intern.startswith("fd"))
+        self.assertTrue(extern.startswith("2001:db8"))
+
     def test_ipv6_valid(self):
         v = ph.generate("ipv6", "2606:4700::1", 3)
         self.assertEqual(ipaddress.ip_address(v).version, 6)

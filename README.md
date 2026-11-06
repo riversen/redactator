@@ -85,6 +85,12 @@ underscore-prefixed name such as `_spotlight` or `_mdnsresponder`). To
 force-redact one anyway, list it under `usernames` in your config - explicit
 config terms override the exemption.
 
+**Well-known hashes are kept too.** The blank LM hash, the NT hash of an empty
+password, and the empty-string MD5/SHA digests are universal constants, not
+secrets, so they are left intact - while real hashes on the same line are still
+redacted. This keeps useful signal (such as "this account has no password set")
+visible without leaking anything.
+
 ### When in doubt: the local LLM
 
 Genuinely ambiguous tokens (a bare 64-char hex that might be a password hash or
@@ -113,15 +119,25 @@ synthetic:
 
 | Original | Placeholder |
 | --- | --- |
-| `10.10.5.23` (private) | `10.200.0.1` (stays private) |
-| `8.8.8.8` (public) | `203.0.113.1` (documentation range) |
+| `10.10.5.23` (internal) | `10.200.0.1` (internal-looking) |
+| `8.8.8.8` (external) | `198.18.0.1` (external-looking, reserved) |
+| `fc00::1` (ULA / internal) | `fd00::1` |
+| `2606:4700::1` (global) | `2001:db8::1` |
+| `10.0.0.0/24` (CIDR) | `10.200.0.0/24` (prefix kept) |
 | `acme-corp.com` | `client1.example` |
 | `dc01.acme-corp.com` | `host01.client1.example` |
 | `jsmith` | `user1` |
 | `00:0C:29:AB:CD:EF` | `02:...` (locally-administered) |
-| `31d6cfe0...` (hash) | same-length random hex |
+| `8846f7eaee8fb117...` (NTLM) | same-length random hex |
 
 Same input + same vault always produce the same placeholders.
+
+**Internal and external IPs stay distinguishable.** Internal addresses (RFC1918,
+CGNAT, link-local, loopback) map into a private-looking `10.200.x` block;
+external addresses map into a reserved, public-looking block starting `198.18`,
+so the two never share their first two octets. IPv6 gets the same split: ULA and
+link-local map to `fd00::`, global addresses to the `2001:db8::` documentation
+range. CIDR prefixes are preserved.
 
 ## Config file (JSON or TOML)
 

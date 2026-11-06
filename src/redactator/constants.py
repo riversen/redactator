@@ -176,6 +176,22 @@ DEFAULT_ACCOUNTS: frozenset[str] = frozenset({
     "_findmydevice", "_datadetectors", "_diskimagesiod", "_unknown", "_cvmsroot",
 })
 
+# Well-known, non-secret hash constants that must NOT be redacted: the blank LM
+# hash and the NT hash of an empty password (ubiquitous in secretsdump output),
+# plus the empty-string digests for the common algorithms. These are public
+# constants, so keeping them leaks nothing while preserving useful signal (e.g.
+# "this account has no password set"). Compared case-insensitively.
+DEFAULT_HASHES: frozenset[str] = frozenset({
+    "aad3b435b51404eeaad3b435b51404ee",  # blank LM hash (LM disabled / empty)
+    "aad3b435b51404ee",                  # single LM half of empty
+    "31d6cfe0d16ae931b73c59d7e0c089c0",  # NT hash of the empty password
+    "d41d8cd98f00b204e9800998ecf8427e",  # MD5("")
+    "da39a3ee5e6b4b0d3255bfef95601890afd80709",  # SHA1("")
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",  # SHA256("")
+    "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+    "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",  # SHA512("")
+})
+
 # A compact English stopword list to keep LLM candidate noise down.
 STOPWORDS: frozenset[str] = frozenset({
     "the", "and", "for", "are", "but", "not", "you", "all", "any", "can",

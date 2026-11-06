@@ -62,23 +62,23 @@ class TestDetectors(unittest.TestCase):
         self.assertEqual(spans_for("user=alice", "username"), ["alice"])
 
     def test_secretsdump_custom_user(self):
-        line = "svc_sql:1150:aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0:::"
+        line = "svc_sql:1150:aad3b435b51404eeaad3b435b51404ee:e19ccf75ee54e06b06a5907af13cef42:::"
         got = iter_matches(line, Config())
         hashes = [m.text for m in got if m.category == "hash"]
         users = [m.text for m in got if m.category == "username"]
-        self.assertIn("aad3b435b51404eeaad3b435b51404ee", hashes)
-        self.assertIn("31d6cfe0d16ae931b73c59d7e0c089c0", hashes)
+        self.assertIn("e19ccf75ee54e06b06a5907af13cef42", hashes)       # real NT redacted
+        self.assertNotIn("aad3b435b51404eeaad3b435b51404ee", hashes)    # blank LM kept
         self.assertIn("svc_sql", users)
 
     def test_default_accounts_exempt(self):
         # built-in / default account names are kept; their hashes still redacted
         for name in ("Administrator", "krbtgt", "Guest", "root", "_spotlight", "postgres"):
-            line = f"{name}:500:aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0:::"
+            line = f"{name}:500:aad3b435b51404eeaad3b435b51404ee:e19ccf75ee54e06b06a5907af13cef42:::"
             got = iter_matches(line, Config())
             users = [m.text for m in got if m.category == "username"]
             hashes = [m.text for m in got if m.category == "hash"]
             self.assertNotIn(name, users, f"{name} should be exempt")
-            self.assertTrue(hashes, f"hashes for {name} should still be redacted")
+            self.assertIn("e19ccf75ee54e06b06a5907af13cef42", hashes)
 
     def test_macos_service_account_pattern(self):
         # underscore-prefixed macOS daemon accounts are exempt generically
@@ -92,6 +92,19 @@ class TestDetectors(unittest.TestCase):
         cfg = Config(usernames=["Administrator"])
         got = iter_matches("Administrator logged in", cfg)
         self.assertIn("Administrator", [m.text for m in got if m.category == "username"])
+
+    def test_default_hashes_exempt(self):
+        # blank LM + empty-password NT are well-known constants -> not redacted
+        line = "Administrator:500:aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0:::"
+        hashes = [m.text for m in iter_matches(line, Config()) if m.category == "hash"]
+        self.assertEqual(hashes, [])
+
+    def test_mixed_hashes_only_real_redacted(self):
+        line = "svc:1103:aad3b435b51404eeaad3b435b51404ee:e19ccf75ee54e06b06a5907af13cef42:::"
+        # (detectors may report the span more than once; the engine dedupes on
+        # selection - here we only care which distinct hashes are flagged)
+        hashes = {m.text for m in iter_matches(line, Config()) if m.category == "hash"}
+        self.assertEqual(hashes, {"e19ccf75ee54e06b06a5907af13cef42"})
 
     def test_shadow(self):
         got = iter_matches("root:$6$abcd$efghijABCDEFmnop:19000:0:99999:7:::", Config())

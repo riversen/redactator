@@ -18,17 +18,30 @@ import random
 import re
 import string
 
-# Reserved IPv4 documentation ranges (RFC 5737) + benchmarking (RFC 2544) used
-# as the pool for public addresses.
-_PUBLIC_V4_POOLS = [
+# IPv4 synthetic pools. Internal originals (RFC1918 + CGNAT + link-local +
+# loopback) map into a private-looking 10.200.x block; external originals map
+# into a public-looking reserved block starting 198.18. The two never share
+# their first two octets, so internal vs external is obvious at a glance.
+_INTERNAL_V4_NETS = [
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+              "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8")
+]
+_INTERNAL_V4_BASE = int(ipaddress.ip_address("10.200.0.0"))
+_INTERNAL_V4_TOP = int(ipaddress.ip_address("10.255.255.254"))
+# External pool: RFC 2544 benchmarking block (large, non-routable) first, then
+# RFC 5737 documentation ranges. None of these begin with 10.200.
+_EXTERNAL_V4_POOLS = [
+    ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("203.0.113.0/24"),
     ipaddress.ip_network("198.51.100.0/24"),
     ipaddress.ip_network("192.0.2.0/24"),
-    ipaddress.ip_network("198.18.0.0/15"),
 ]
-# Synthetic private pool: high up inside 10/8 where real deployments rarely sit.
-_PRIVATE_V4_BASE = int(ipaddress.ip_address("10.200.0.0"))
-_PRIVATE_V4_TOP = int(ipaddress.ip_address("10.255.255.254"))
+# IPv6 synthetic bases: internal (ULA fc00::/7, link-local, loopback) -> a
+# ULA-looking fd00:: block; external (global) -> the 2001:db8::/32 doc range.
+_INTERNAL_V6_NETS = [ipaddress.ip_network(n) for n in ("fc00::/7", "fe80::/10", "::1/128")]
+_INTERNAL_V6_BASE = int(ipaddress.ip_address("fd00::"))
+_EXTERNAL_V6_BASE = int(ipaddress.ip_address("2001:db8::"))
 
 
 def _rng(category: str, index: int) -> random.Random:
@@ -36,59 +49,67 @@ def _rng(category: str, index: int) -> random.Random:
     return random.Random(f"redactator::{category}::{index}")
 
 
-def _public_v4(index: int) -> str:
-    offset = index
-    for net in _PUBLIC_V4_POOLS:
-        hosts = int(net.num_addresses) - 2  # skip network + broadcast
-        if offset < hosts:
-            return str(net.network_address + 1 + offset)
-        offset -= hosts
-    # Exhausted the nice pools: fall back into reserved 240.0.0.0/4.
-    addr = int(ipaddress.ip_address("240.0.0.1")) + offset
-    return str(ipaddress.ip_address(addr & 0xFFFFFFFF))
+def _is_internal_v4(ip: ipaddress.IPv4Address) -> bool:
+    return any(ip in net for net in _INTERNAL_V4_NETS)
 
 
-def _private_v4(index: int) -> str:
-    addr = _PRIVATE_V4_BASE + index
-    if addr > _PRIVATE_V4_TOP:
-        addr = _PRIVATE_V4_BASE + (index % (_PRIVATE_V4_TOP - _PRIVATE_V4_BASE))
+def _internal_v4(index: int) -> str:
+    addr = _INTERNAL_V4_BASE + index
+    if addr > _INTERNAL_V4_TOP:
+        addr = _INTERNAL_V4_BASE + (index % (_INTERNAL_V4_TOP - _INTERNAL_V4_BASE))
     octets = [(addr >> 24) & 255, (addr >> 16) & 255, (addr >> 8) & 255, addr & 255]
     if octets[3] in (0, 255):
         octets[3] = 1
     return ".".join(str(o) for o in octets)
 
 
+def _external_v4(index: int) -> str:
+    offset = index
+    for net in _EXTERNAL_V4_POOLS:
+        hosts = int(net.num_addresses) - 2  # skip network + broadcast
+        if offset < hosts:
+            return str(net.network_address + 1 + offset)
+        offset -= hosts
+    addr = int(ipaddress.ip_address("240.0.0.1")) + offset  # reserved 240.0.0.0/4
+    return str(ipaddress.ip_address(addr & 0xFFFFFFFF))
+
+
 def _ipv4(original: str, index: int) -> str:
     try:
-        ip = ipaddress.ip_address(original)
-        is_private = ip.is_private
+        internal = _is_internal_v4(ipaddress.ip_address(original))
     except ValueError:
-        is_private = False
-    return _private_v4(index) if is_private else _public_v4(index)
+        internal = False
+    return _internal_v4(index) if internal else _external_v4(index)
+
+
+def _is_internal_v6(ip: ipaddress.IPv6Address) -> bool:
+    return any(ip in net for net in _INTERNAL_V6_NETS)
 
 
 def _ipv6(original: str, index: int) -> str:
-    # 2001:db8::/32 is the IPv6 documentation range (RFC 3849).
-    return str(ipaddress.ip_address(int(ipaddress.ip_address("2001:db8::")) + index + 1))
+    try:
+        internal = _is_internal_v6(ipaddress.ip_address(original))
+    except ValueError:
+        internal = False
+    base = _INTERNAL_V6_BASE if internal else _EXTERNAL_V6_BASE
+    return str(ipaddress.ip_address(base + index + 1))
 
 
 def _cidr(original: str, index: int, v6: bool) -> str:
     try:
         net = ipaddress.ip_network(original, strict=False)
         prefix = net.prefixlen
+        base_ip = str(net.network_address)
     except ValueError:
-        prefix = 24 if not v6 else 64
-    base = _ipv6(original, index) if v6 else _ipv4(str(ipaddress.ip_network(original, strict=False).network_address) if _looks_v4(original) else original, index)
-    # Re-align base to the network boundary so the result is a clean CIDR.
+        prefix = 64 if v6 else 24
+        base_ip = original
+    base = _ipv6(base_ip, index) if v6 else _ipv4(base_ip, index)
+    # Re-align to the network boundary so the result is a clean CIDR.
     try:
-        net = ipaddress.ip_network(f"{base}/{prefix}", strict=False)
-        return f"{net.network_address}/{prefix}"
+        out = ipaddress.ip_network(f"{base}/{prefix}", strict=False)
+        return f"{out.network_address}/{prefix}"
     except ValueError:
         return f"{base}/{prefix}"
-
-
-def _looks_v4(text: str) -> bool:
-    return ":" not in text
 
 
 def _mac(original: str, index: int) -> str:
