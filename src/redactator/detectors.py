@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .constants import ALLOWLIST, COMMON_ACRONYMS, FILE_EXTS, STOPWORDS, TLDS
+from .constants import ALLOWLIST, COMMON_ACRONYMS, DEFAULT_ACCOUNTS, FILE_EXTS, STOPWORDS, TLDS
 
 CONFIG_PRIORITY = 82
 LLM_PRIORITY = 20
@@ -56,6 +56,17 @@ def _strip_quotes(text: str, start: int, end: int) -> tuple[int, int]:
     if end - start >= 2 and text[start] in "\"'" and text[end - 1] == text[start]:
         return start + 1, end - 1
     return start, end
+
+
+# macOS daemon/service accounts are underscore-prefixed by convention
+# (_mdnsresponder, _spotlight, ...). This catches the long tail generically.
+_SERVICE_ACCT_RE = re.compile(r"^_[a-z][a-z0-9_.\-]*$")
+
+
+def _is_default_user(token: str, allow: set) -> bool:
+    """True if *token* is a built-in/default account that must not be redacted."""
+    low = token.lower()
+    return low in allow or _SERVICE_ACCT_RE.match(low) is not None
 
 
 def _valid_domain(d: str) -> bool:
@@ -163,7 +174,7 @@ RE_CCARD = re.compile(r"(?<![\d\-])(?:\d[ \-]?){13,19}(?![\d\-])")
 # detection
 # ---------------------------------------------------------------------------
 def iter_matches(text: str, config) -> list[Match]:
-    allow = set(ALLOWLIST)
+    allow = set(ALLOWLIST) | set(DEFAULT_ACCOUNTS)
     if config is not None:
         allow |= {a.lower() for a in getattr(config, "allow", [])}
 
@@ -192,12 +203,12 @@ def iter_matches(text: str, config) -> list[Match]:
         for m in RE_CRYPT.finditer(text):
             add(m.start(), m.end(), "hash", pr("hash"))
         for m in RE_SECRETSDUMP.finditer(text):
-            if enabled("username"):
+            if enabled("username") and not _is_default_user(m.group("user"), allow):
                 add(*m.span("user"), "username", pr("hash"))
             add(*m.span("lm"), "hash", pr("hash"))
             add(*m.span("nt"), "hash", pr("hash"))
         for m in RE_SHADOW.finditer(text):
-            if enabled("username") and m.group("user").lower() not in allow:
+            if enabled("username") and not _is_default_user(m.group("user"), allow):
                 add(*m.span("user"), "username", pr("hash"))
             add(*m.span("hash"), "hash", pr("hash"))
         for m in RE_LMNT.finditer(text):
@@ -222,7 +233,7 @@ def iter_matches(text: str, config) -> list[Match]:
         for rx in (RE_USER_KV, RE_USER_CLI):
             for m in rx.finditer(text):
                 s, e = _strip_quotes(text, *m.span("v"))
-                if text[s:e].lower() not in allow:
+                if not _is_default_user(text[s:e], allow):
                     add(s, e, "username", pr("username"))
     if enabled("hostname"):
         for m in RE_HOST_KV.finditer(text):
@@ -249,14 +260,15 @@ def iter_matches(text: str, config) -> list[Match]:
         dom, user = m.group("dom"), m.group("user")
         if enabled("netbios") and dom.lower() not in allow:
             add(*m.span("dom"), "netbios", pr("netbios"))
-        if enabled("username") and user.lower() not in allow:
+        if enabled("username") and not _is_default_user(user, allow):
             add(*m.span("user"), "username", pr("username"))
 
     # e-mail -> username + domain
     if enabled("email"):
         for m in RE_EMAIL.finditer(text):
             if _valid_domain(m.group("dom")):
-                add(*m.span("local"), "username", pr("email"))
+                if not _is_default_user(m.group("local"), allow):
+                    add(*m.span("local"), "username", pr("email"))
                 add(*m.span("dom"), "domain", pr("email"))
 
     # --- standalone patterns --------------------------------------------
@@ -334,7 +346,7 @@ def llm_candidates(text: str, taken: list[tuple[int, int]], config, aggressive: 
     Returns a mapping ``token -> [spans]`` for tokens that are not already
     covered by a higher-confidence match and are not obviously safe.
     """
-    allow = set(ALLOWLIST)
+    allow = set(ALLOWLIST) | set(DEFAULT_ACCOUNTS)
     if config is not None:
         allow |= {a.lower() for a in getattr(config, "allow", [])}
     taken_sorted = sorted(taken)

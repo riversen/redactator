@@ -117,6 +117,16 @@ class TestEngine(unittest.TestCase):
         self.assertIn("mail.", res.text)  # generic label kept
         self.assertEqual(back, text)
 
+    def test_default_accounts_not_redacted(self):
+        text = ("Administrator:500:aad3b435b51404eeaad3b435b51404ee:"
+                "31d6cfe0d16ae931b73c59d7e0c089c0:::\n"
+                "pivot via ACME\\jdoe next\n")
+        res, back, _, _ = rt(text)
+        self.assertIn("Administrator", res.text)                       # built-in kept
+        self.assertNotIn("31d6cfe0d16ae931b73c59d7e0c089c0", res.text)  # hash redacted
+        self.assertNotIn("jdoe", res.text)                             # real user redacted
+        self.assertEqual(back, text)
+
     def test_llm_flags_hostname(self):
         text = "pivot to EXCH2016 then dump"
         llm = FakeLLM({"EXCH2016": "hostname"})

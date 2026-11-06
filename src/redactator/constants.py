@@ -135,6 +135,47 @@ ALLOWLIST: frozenset[str] = frozenset(w.lower() for w in {
     "readme", "license", "makefile", "dockerfile",
 })
 
+# Built-in / default account names that are NOT client-identifying - every
+# Windows or Unix host has them - so they are never redacted (the hashes and
+# other secrets on the same line still are). To force-redact one anyway, list
+# it explicitly under config "usernames" (config terms bypass this exemption).
+DEFAULT_ACCOUNTS: frozenset[str] = frozenset({
+    # Windows / Active Directory built-ins (RIDs 500-504 and friends)
+    "administrator", "administrador", "administrateur", "guest", "krbtgt",
+    "defaultaccount", "wdagutilityaccount", "anonymous", "anonymous logon",
+    # Windows service / virtual accounts
+    "system", "localsystem", "networkservice", "localservice",
+    "trustedinstaller", "iusr", "iwam", "msdtc", "dwm-1", "dwm-2", "dwm-3",
+    "umfd-0", "umfd-1", "umfd-2",
+    # Unix / Linux built-ins commonly seen in /etc/passwd and shadow dumps
+    "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail",
+    "news", "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats",
+    "nobody", "sshd", "syslog", "messagebus", "systemd-network",
+    "systemd-resolve", "systemd-timesync", "_apt", "tss", "uuidd", "tcpdump",
+    "landscape", "pollinate", "ftp", "halt", "shutdown", "operator", "adm",
+    # more Linux / distro system accounts
+    "dbus", "polkitd", "rtkit", "colord", "geoclue", "avahi", "avahi-autoipd",
+    "chrony", "ntp", "dnsmasq", "nscd", "sssd", "statd", "gdm", "lightdm",
+    "sddm", "pulse", "systemd-coredump", "systemd-oom", "kernoops", "whoopsie",
+    "usbmux", "saned", "hplip", "cups", "cups-pk-helper", "scanner", "memcache",
+    "haproxy", "debian-exim", "debian-snmp", "epmd", "rabbitmq", "elasticsearch",
+    # common default service accounts
+    "mysql", "postgres", "mongodb", "redis", "nginx", "apache", "tomcat",
+    "oracle", "named", "dovecot", "postfix", "rpc", "rpcuser", "nfsnobody",
+    # macOS service accounts (most are underscore-prefixed; see SERVICE_ACCT_RE
+    # in detectors.py, which exempts any _-prefixed system account generically)
+    "_mdnsresponder", "_www", "_sshd", "_spotlight", "_windowserver",
+    "_coreaudiod", "_locationd", "_softwareupdate", "_appstore", "_usbmuxd",
+    "_taskgated", "_networkd", "_distnote", "_trustd", "_mbsetupuser", "_ard",
+    "_appleevents", "_analyticsd", "_timed", "_nearbyd", "_hidd", "_logd",
+    "_displaypolicyd", "_nsurlsessiond", "_driverkit", "_appinstalld",
+    "_installer", "_installassistant", "_securityagent", "_fpsd", "_assetcache",
+    "_captiveagent", "_ctkd", "_applepay", "_coremediaiod", "_launchservicesd",
+    "_iconservices", "_postfix", "_dovecot", "_dovenull", "_calendar",
+    "_teamsserver", "_devicemgr", "_gamecontrollerd", "_oahd", "_mobileasset",
+    "_findmydevice", "_datadetectors", "_diskimagesiod", "_unknown", "_cvmsroot",
+})
+
 # A compact English stopword list to keep LLM candidate noise down.
 STOPWORDS: frozenset[str] = frozenset({
     "the", "and", "for", "are", "but", "not", "you", "all", "any", "can",

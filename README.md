@@ -76,6 +76,15 @@ High-confidence detectors (always on, toggle off with `--disable`):
 Plus any exact **client names, hostnames, usernames, domains or extra terms**
 you list in a config file - the most reliable signal, because you know them.
 
+**Default accounts are never redacted.** Built-in account names are universal,
+not client-identifying, so they are kept while the hashes and other secrets on
+the same line are still redacted: Windows/AD (`Administrator`, `Guest`,
+`krbtgt`, `DefaultAccount`, `SYSTEM`, ...), Unix/Linux (`root`, `daemon`,
+`www-data`, `postgres`, `sshd`, ...) and macOS service accounts (any
+underscore-prefixed name such as `_spotlight` or `_mdnsresponder`). To
+force-redact one anyway, list it under `usernames` in your config - explicit
+config terms override the exemption.
+
 ### When in doubt: the local LLM
 
 Genuinely ambiguous tokens (a bare 64-char hex that might be a password hash or
