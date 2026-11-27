@@ -18,6 +18,8 @@ import random
 import re
 import string
 
+from .constants import INTERNAL_TLDS
+
 # IPv4 synthetic pools. Internal originals (RFC1918 + CGNAT + link-local +
 # loopback) map into a private-looking 10.200.x block; external originals map
 # into a public-looking reserved block starting 198.18. The two never share
@@ -150,7 +152,35 @@ def _term(original: str, index: int) -> str:
 
 def _domain(original: str, index: int) -> str:
     # Registered-domain placeholder; the engine prepends preserved subdomains.
-    return f"client{index + 1}.example"
+    # Internal zones keep their suffix (acme.local -> client1.local).
+    # "domainN" rather than "clientN": client names already use ClientN, and the
+    # two must not read as the same organisation.
+    tld = original.rsplit(".", 1)[-1].lower()
+    if tld in INTERNAL_TLDS:
+        return f"domain{index + 1}.{tld}"
+    return f"domain{index + 1}.example"
+
+
+def _person(original: str, index: int) -> str:
+    return f"Person{index + 1}"
+
+
+def _phone(original: str, index: int) -> str:
+    """Same layout, fictional digits (NANP 555-01xx range where it applies)."""
+    digits = [c for c in original if c.isdigit()]
+    n = len(digits)
+    if n == 10 or (n == 11 and digits[0] == "1"):
+        lead = digits[:1] if n == 11 else []
+        line = f"{100 + index:04d}"[-4:]
+        new = lead + list("555555" + line)
+    else:
+        # keep the country code (digits before the first separator after '+')
+        m = re.match(r"\+(\d{1,3})", original)
+        keep = len(m.group(1)) if m else 0
+        r = _rng("phone", index)
+        new = digits[:keep] + [str(r.randint(0, 9)) for _ in range(n - keep)]
+    it = iter(new)
+    return "".join(next(it) if c.isdigit() else c for c in original)
 
 
 _PW_CLASSES = [string.ascii_lowercase, string.ascii_uppercase, string.digits, "!@#$%^&*-_"]
@@ -305,6 +335,8 @@ _GENERATORS = {
     "netbios": _netbios,
     "username": _username,
     "client": _client,
+    "person": _person,
+    "phone": _phone,
     "term": _term,
     "domain": _domain,
     "password": _password,

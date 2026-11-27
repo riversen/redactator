@@ -19,8 +19,12 @@ class TestDetectors(unittest.TestCase):
         self.assertIn("ipv4", cats("ping 192.168.1.1"))
 
     def test_ipv4_cidr(self):
-        got = iter_matches("route 10.0.0.0/8 dev eth0", Config())
-        self.assertTrue(any(m.category == "ipv4_cidr" and m.text == "10.0.0.0/8" for m in got))
+        got = iter_matches("route 10.20.0.0/16 dev eth0", Config())
+        self.assertTrue(any(m.category == "ipv4_cidr" and m.text == "10.20.0.0/16" for m in got))
+
+    def test_generic_private_blocks_and_addresses_kept(self):
+        got = iter_matches("route 10.0.0.0/8 via 0.0.0.0, lo 127.0.0.1, 192.168.0.0/16", Config())
+        self.assertEqual([m for m in got if m.category.startswith("ipv")], [])
 
     def test_ipv6(self):
         self.assertIn("ipv6", cats("addr 2001:db8::dead:beef"))

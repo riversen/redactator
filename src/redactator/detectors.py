@@ -21,8 +21,10 @@ import re
 from dataclasses import dataclass
 
 from .constants import (
-    ALLOWLIST, COMMON_ACRONYMS, DEFAULT_ACCOUNTS, DEFAULT_HASHES, FILE_EXTS, STOPWORDS, TLDS,
+    ALLOWLIST, COMMON_ACRONYMS, DEFAULT_ACCOUNTS, DEFAULT_HASHES, FILE_EXTS, MULTI_SUFFIXES,
+    PUBLIC_DOMAINS, STOPWORDS, TLDS,
 )
+from .netmap import is_generic as _generic_ip
 
 CONFIG_PRIORITY = 82
 LLM_PRIORITY = 20
@@ -69,6 +71,24 @@ def _is_default_user(token: str, allow: set) -> bool:
     """True if *token* is a built-in/default account that must not be redacted."""
     low = token.lower()
     return low in allow or _SERVICE_ACCT_RE.match(low) is not None
+
+
+def _registered(d: str) -> str:
+    labels = d.lower().rstrip(".").split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in MULTI_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _keep_domain(d: str, config, allow: set) -> bool:
+    """True when a detected domain should stay readable: an allow-listed name
+    or a public reference site (unless keep_public_domains is off)."""
+    low = d.lower()
+    reg = _registered(low)
+    if low in allow or reg in allow:
+        return True
+    keep_public = getattr(config, "keep_public_domains", True) if config is not None else True
+    return keep_public and reg in PUBLIC_DOMAINS
 
 
 def _valid_domain(d: str) -> bool:
@@ -170,6 +190,14 @@ RE_UUID = re.compile(
 )
 RE_SID = re.compile(r"(?<![\w\-])S-1-(?:\d{1,10}-){1,14}\d{1,10}(?![\w\-])")
 RE_CCARD = re.compile(r"(?<![\d\-])(?:\d[ \-]?){13,19}(?![\d\-])")
+# North American numbers: 312-555-0142, 646.555.0177, (312) 555-0142, +1 312 555 0142
+RE_PHONE_NANP = re.compile(
+    r"(?<![\w.+\-/])(?:\+?1[ .\-]?)?(?:\(\d{3}\)[ .\-]?|\d{3}[ .\-])\d{3}[ .\-]\d{4}(?![\w\-/]|\.\d)"
+)
+# International with an explicit +country code: +44 20 7946 0958, +91-80-1234-5678
+RE_PHONE_INTL = re.compile(
+    r"(?<![\w+])\+\d{1,3}(?:[ .\-]?\(?\d{1,5}\)?){2,6}(?![\w\-]|\.\d)"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +285,7 @@ def iter_matches(text: str, config) -> list[Match]:
             if val.lower() in allow:
                 continue
             if _valid_domain(val):
-                if enabled("domain"):
+                if enabled("domain") and not _keep_domain(val, config, allow):
                     add(s0, e0, "domain", pr("domain"))
             elif enabled("netbios"):
                 add(s0, e0, "netbios", pr("netbios"))
@@ -276,20 +304,44 @@ def iter_matches(text: str, config) -> list[Match]:
             if _valid_domain(m.group("dom")):
                 if not _is_default_user(m.group("local"), allow):
                     add(*m.span("local"), "username", pr("email"))
-                add(*m.span("dom"), "domain", pr("email"))
+                # same rank as any domain, so a config term inside it ("Morvex"
+                # in morvex.com) loses to the longer domain match
+                if not _keep_domain(m.group("dom"), config, allow):
+                    add(*m.span("dom"), "domain", pr("domain"))
 
     # --- standalone patterns --------------------------------------------
+    # Whole private blocks (10.0.0.0/8) and special addresses (0.0.0.0,
+    # 127.0.0.1) identify nobody: keep them, and keep their address part from
+    # being picked up as a bare IP.
+    generic_spans: list[tuple[int, int]] = []
+
+    def not_generic(m) -> bool:
+        if _generic_ip(m.group(0)):
+            generic_spans.append(m.span())
+            return False
+        s0, e0 = m.span()
+        return not any(gs <= s0 and e0 <= ge for gs, ge in generic_spans)
+
     if enabled("ipv4"):
         for m in RE_IPV4_CIDR.finditer(text):
-            add(m.start(), m.end(), "ipv4_cidr", pr("ipv4_cidr"))
+            if not_generic(m):
+                add(m.start(), m.end(), "ipv4_cidr", pr("ipv4_cidr"))
         for m in RE_IPV4.finditer(text):
-            add(m.start(), m.end(), "ipv4", pr("ipv4"))
+            if not_generic(m):
+                add(m.start(), m.end(), "ipv4", pr("ipv4"))
     if enabled("ipv6"):
         for m in RE_IPV6_CIDR.finditer(text):
-            add(m.start(), m.end(), "ipv6_cidr", pr("ipv6_cidr"))
+            if not_generic(m):
+                add(m.start(), m.end(), "ipv6_cidr", pr("ipv6_cidr"))
         for m in RE_IPV6.finditer(text):
-            if ":" in m.group(0):
+            if ":" in m.group(0) and not_generic(m):
                 add(m.start(), m.end(), "ipv6", pr("ipv6"))
+    if enabled("phone"):
+        for rx in (RE_PHONE_NANP, RE_PHONE_INTL):
+            for m in rx.finditer(text):
+                digits = re.sub(r"\D", "", m.group(0))
+                if 10 <= len(digits) <= 15:
+                    add(m.start(), m.end(), "phone", pr("phone"))
     if enabled("mac"):
         for m in RE_MAC.finditer(text):
             add(m.start(), m.end(), "mac", pr("mac"))
@@ -308,7 +360,7 @@ def iter_matches(text: str, config) -> list[Match]:
     # --- domains (standalone) -------------------------------------------
     if enabled("domain"):
         for m in RE_DOMAIN.finditer(text):
-            if _valid_domain(m.group("d")):
+            if _valid_domain(m.group("d")) and not _keep_domain(m.group("d"), config, allow):
                 add(*m.span("d"), "domain", pr("domain"))
 
     # --- config-supplied exact terms ------------------------------------
@@ -326,6 +378,7 @@ def _config_matches(text: str, config) -> list[Match]:
         (getattr(config, "hostnames", []), "hostname"),
         (getattr(config, "usernames", []), "username"),
         (getattr(config, "domains", []), "domain"),
+        (getattr(config, "people", []), "person"),
         (getattr(config, "extra_terms", []), "term"),
     ]
     for terms, category in buckets:
@@ -333,10 +386,28 @@ def _config_matches(text: str, config) -> list[Match]:
         if not terms or not config.is_enabled(category):
             continue
         terms = sorted(set(terms), key=len, reverse=True)
-        pattern = r"(?<!\w)(?:%s)(?!\w)" % "|".join(re.escape(t) for t in terms)
+        # Boundary = not next to a letter/digit, so "Globex" also matches in
+        # "globex_prod" and "globex-corp".
+        pattern = r"(?<![^\W_])(?:%s)(?![^\W_])" % "|".join(re.escape(t) for t in terms)
         for m in re.finditer(pattern, text, flags):
             out.append(Match(m.start(), m.end(), m.group(0), category, CONFIG_PRIORITY, "config"))
+    # regex patterns ("patterns": {"hostname": ["MVX[A-Z0-9-]{2,}"]})
+    allow = {a.lower() for a in getattr(config, "allow", []) or []}
+    for cat, pats in (getattr(config, "patterns", None) or {}).items():
+        category = _PATTERN_CATS.get(cat, cat)
+        pats = [p for p in pats if p]
+        if not pats or not config.is_enabled(category):
+            continue
+        rx = re.compile(r"(?<![^\W_])(?:%s)(?![^\W_])" % "|".join(f"(?:{p})" for p in pats), flags)
+        for m in rx.finditer(text):
+            if m.end() > m.start() and m.group(0).lower() not in allow:
+                out.append(Match(m.start(), m.end(), m.group(0), category, CONFIG_PRIORITY, "config"))
     return out
+
+
+_PATTERN_CATS = {"hostnames": "hostname", "usernames": "username", "client_names": "client",
+                 "clients": "client", "people": "person", "extra": "term", "extra_terms": "term",
+                 "domains": "domain"}
 
 
 # ---------------------------------------------------------------------------

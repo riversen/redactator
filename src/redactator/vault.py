@@ -5,6 +5,11 @@ consistent (the same value always gets the same placeholder) and so a later
 ``--unredact`` pass can put the originals back. It also caches LLM decisions so
 repeated runs are fast and stable.
 
+Name-like categories (domains, hostnames, client names, usernames, people,
+...) are matched case-insensitively: ``Morvex.com`` and ``morvex.com`` share
+one placeholder. IP addresses and CIDRs go through :mod:`netmap` so subnet
+structure survives redaction.
+
 Security note: the vault necessarily holds the *real* secrets in clear text -
 that is the price of reversibility. Files are written with ``0600`` permissions
 and the CLI warns about it. Treat the vault like the sensitive material it
@@ -20,8 +25,34 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import placeholders
+from .netmap import NetMap
 
-VAULT_VERSION = 2
+VAULT_VERSION = 3
+
+# Categories whose originals are compared case-insensitively.
+CASE_INSENSITIVE = frozenset({
+    "domain", "hostname", "netbios", "client", "term", "username", "person", "llm",
+})
+IP_CATEGORIES = frozenset({"ipv4", "ipv6", "ipv4_cidr", "ipv6_cidr"})
+
+
+def recase(placeholder: str, original: str) -> str:
+    """Give *placeholder* the case pattern of *original*.
+
+    UPPER -> UPPER, lower -> lower, Capitalised -> first letter upper. Distinct
+    spellings of one value then get distinct (exactly reversible) placeholders
+    that are still obviously the same entity.
+    """
+    letters = [c for c in original if c.isalpha()]
+    if not letters:
+        return placeholder
+    if all(c.isupper() for c in letters):
+        return placeholder.upper()
+    if all(c.islower() for c in letters):
+        return placeholder.lower()
+    if letters[0].isupper():
+        return placeholder[:1].upper() + placeholder[1:]
+    return placeholder
 
 
 @dataclass
@@ -38,44 +69,94 @@ class Vault:
     counters: dict[str, int] = field(default_factory=dict)
     llm_decisions: dict[str, dict] = field(default_factory=dict)
     created: str = field(default_factory=lambda: _dt.datetime.now().isoformat(timespec="seconds"))
+    networks: NetMap = field(default_factory=NetMap)
+    version: int = VAULT_VERSION
 
     # Fast lookup indexes (rebuilt on load; not serialized).
-    _by_original: dict[str, str] = field(default_factory=dict, repr=False)
+    _exact: dict[str, str] = field(default_factory=dict, repr=False)     # case-sensitive cats
+    _ci_exact: dict[str, str] = field(default_factory=dict, repr=False)  # every CI spelling seen
+    _folded: dict[str, str] = field(default_factory=dict, repr=False)    # casefold -> base placeholder
     _by_placeholder: dict[str, str] = field(default_factory=dict, repr=False)
+    _ph_category: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         for e in self.entries:
-            self._by_original[e.original] = e.placeholder
-            self._by_placeholder[e.placeholder] = e.original
+            self._index(e)
+            if e.category in IP_CATEGORIES:
+                self.networks.note_original(e.original)
+                self.networks.note_placeholder(e.placeholder)
 
     # -- core mapping ------------------------------------------------------
-    def _store(self, original: str, placeholder: str, category: str) -> None:
-        self.entries.append(Entry(placeholder, original, category))
-        self._by_original[original] = placeholder
-        self._by_placeholder[placeholder] = original
+    def _index(self, e: Entry, base: str | None = None) -> None:
+        if e.category in CASE_INSENSITIVE:
+            self._ci_exact.setdefault(e.original, e.placeholder)
+            self._folded.setdefault(e.original.casefold(), base or e.placeholder)
+        else:
+            self._exact.setdefault(e.original, e.placeholder)
+        self._by_placeholder.setdefault(e.placeholder, e.original)
+        self._ph_category.setdefault(e.placeholder, e.category)
+
+    def _lookup(self, original: str, category: str) -> str | None:
+        if category in CASE_INSENSITIVE:
+            return self._ci_exact.get(original)
+        return self._exact.get(original)
+
+    def _store(self, original: str, placeholder: str, category: str, base: str | None = None) -> None:
+        e = Entry(placeholder, original, category)
+        self.entries.append(e)
+        self._index(e, base)
 
     def _is_free(self, ph: str, original: str) -> bool:
-        if ph == original:
+        if ph == original or ph.casefold() == original.casefold():
             return False
         if ph in self._by_placeholder:
             return False
-        if ph in self._by_original:  # would equal a known original -> avoid
-            return False
+        if ph in self._exact or ph.casefold() in self._folded:
+            return False  # would equal a known original -> avoid
         return True
+
+    def note_originals(self, tokens) -> None:
+        """Tell the network allocator about originals before any are mapped."""
+        for t in tokens:
+            self.networks.note_original(t)
+
+    def _ip_placeholder(self, original: str, category: str) -> str | None:
+        try:
+            if category.endswith("_cidr"):
+                return self.networks.map_cidr(original)
+            return self.networks.map_address(original)
+        except ValueError:
+            return None
 
     def get_or_create(self, original: str, category: str) -> str:
         """Return the placeholder for *original*, allocating one if needed."""
-        existing = self._by_original.get(original)
+        existing = self._lookup(original, category)
         if existing is not None:
             return existing
+        if category in IP_CATEGORIES:
+            ph = self._ip_placeholder(original, category)
+            if ph is not None and self._is_free(ph, original):
+                self._store(original, ph, category)
+                return ph
+        ci = category in CASE_INSENSITIVE
+        if ci:
+            base = self._folded.get(original.casefold())
+            if base is not None:
+                # Another spelling of a known value: same placeholder, the
+                # case pattern of this spelling (Client1 / client1 / CLIENT1).
+                ph = recase(base, original)
+                self._store(original, ph, category, base)
+                return ph
         idx = self.counters.get(category, 0)
-        ph = placeholders.generate(category, original, idx)
+        base = placeholders.generate(category, original, idx)
+        ph = recase(base, original) if ci else base
         idx += 1
         while not self._is_free(ph, original):
-            ph = placeholders.generate(category, original, idx)
+            base = placeholders.generate(category, original, idx)
+            ph = recase(base, original) if ci else base
             idx += 1
         self.counters[category] = idx
-        self._store(original, ph, category)
+        self._store(original, ph, category, base)
         return ph
 
     def register_alias(self, original: str, placeholder: str, category: str) -> str:
@@ -84,7 +165,7 @@ class Vault:
         Ensures the placeholder is unique; if it clashes, a numeric suffix is
         woven into the left-most label so the result stays shape-appropriate.
         """
-        existing = self._by_original.get(original)
+        existing = self._lookup(original, category)
         if existing is not None:
             return existing
         ph = placeholder
@@ -97,14 +178,25 @@ class Vault:
         self._store(original, ph, category)
         return ph
 
+    def lookup(self, original: str, category: str) -> str | None:
+        """Existing placeholder for *original*, or None (never allocates)."""
+        return self._lookup(original, category)
+
     def original_for(self, placeholder: str) -> str | None:
         return self._by_placeholder.get(placeholder)
 
-    def placeholders(self) -> list[str]:
-        return list(self._by_placeholder.keys())
+    def placeholders(self, exclude: frozenset[str] | set[str] = frozenset()) -> list[str]:
+        if not exclude:
+            return list(self._by_placeholder.keys())
+        return [p for p, c in self._ph_category.items() if c not in exclude]
 
     def is_placeholder(self, text: str) -> bool:
         return text in self._by_placeholder
+
+    @property
+    def has_legacy_ip_entries(self) -> bool:
+        """True for a pre-v3 vault holding IPs mapped without subnet structure."""
+        return self.version < 3 and any(e.category in IP_CATEGORIES for e in self.entries)
 
     # -- LLM decision cache ------------------------------------------------
     def remember_decision(self, token: str, sensitive: bool, category: str) -> None:
@@ -123,12 +215,13 @@ class Vault:
     # -- persistence -------------------------------------------------------
     def to_dict(self) -> dict:
         return {
-            "version": VAULT_VERSION,
+            "version": self.version if self.has_legacy_ip_entries else VAULT_VERSION,
             "created": self.created,
             "entries": [
                 {"placeholder": e.placeholder, "original": e.original, "category": e.category}
                 for e in self.entries
             ],
+            "networks": self.networks.to_list(),
             "counters": self.counters,
             "llm_decisions": self.llm_decisions,
         }
@@ -168,6 +261,8 @@ class Vault:
             counters=dict(raw.get("counters", {})),
             llm_decisions=dict(raw.get("llm_decisions", {})),
             created=raw.get("created", _dt.datetime.now().isoformat(timespec="seconds")),
+            networks=NetMap.from_list(raw.get("networks", [])),
+            version=int(raw.get("version", 1)),
         )
 
     @classmethod

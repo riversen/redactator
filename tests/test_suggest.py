@@ -22,7 +22,23 @@ class TestChunkAndOccurrences(unittest.TestCase):
         text = "".join(f"line {i}\n" for i in range(2000))
         chunks = suggest._chunk(text, max_chars=500)
         self.assertGreater(len(chunks), 1)
-        self.assertEqual("".join(chunks), text)  # lossless
+        self.assertEqual("".join(suggest._chunk(text, max_chars=500, overlap=0)), text)  # lossless
+        self.assertTrue(all(len(c) <= 500 for c in chunks))
+        seen = set("".join(chunks).splitlines())
+        self.assertEqual(seen, set(text.splitlines()))            # every line covered
+        # consecutive chunks share context at the seam
+        tail = chunks[0][-300:].split("\n", 1)[1]
+        self.assertTrue(chunks[1].startswith(tail))
+
+    def test_chunk_prefers_paragraph_break_and_cuts_long_lines(self):
+        para = "x" * 60 + "\n"
+        text = para * 5 + "\n" + para * 3
+        chunks = suggest._chunk(text, max_chars=400, overlap=0)
+        self.assertEqual(chunks[0], para * 5 + "\n")
+        long = ("word " * 300).strip()
+        parts = suggest._chunk(long, max_chars=200, overlap=0)
+        self.assertEqual("".join(parts), long)
+        self.assertTrue(all(len(p) <= 200 for p in parts))
 
     def test_chunk_small(self):
         self.assertEqual(suggest._chunk("hello"), ["hello"])
@@ -70,7 +86,7 @@ class TestCollect(unittest.TestCase):
 
     def test_drops_hallucinated_term(self):
         llm = FakeLLM([{"term": "NotInText", "category": "client", "reason": "x"}])
-        items = suggest.collect_suggestions(self.TEXT, set(), llm).items
+        items = suggest.collect_suggestions(self.TEXT, set(), llm, heuristics=False).items
         self.assertEqual(items, [])
 
     def test_dedup_case_insensitive(self):
@@ -78,12 +94,12 @@ class TestCollect(unittest.TestCase):
             {"term": "Acme Corp", "category": "client", "reason": "a"},
             {"term": "acme corp", "category": "client", "reason": "b"},
         ])
-        items = suggest.collect_suggestions(self.TEXT, set(), llm).items
+        items = suggest.collect_suggestions(self.TEXT, set(), llm, heuristics=False).items
         self.assertEqual(len(items), 1)
 
     def test_excludes_existing(self):
         llm = FakeLLM([{"term": "Acme Corp", "category": "client", "reason": "a"}])
-        items = suggest.collect_suggestions(self.TEXT, {"acme corp"}, llm).items
+        items = suggest.collect_suggestions(self.TEXT, {"acme corp"}, llm, heuristics=False).items
         self.assertEqual(items, [])
 
     def test_fallback_without_llm(self):
@@ -95,6 +111,164 @@ class TestCollect(unittest.TestCase):
         self.assertIn("EXCH2019", terms)
         self.assertIn("DC01-FIN", terms)
         self.assertTrue(all(it.cat_key == "hostnames" for it in items))
+
+
+class TestHeuristics(unittest.TestCase):
+    ROE = (
+        "**Morvex Technologies, Inc.**\n\n**To: Dana Holt**\n\n"
+        "**From:** Lena Ward - CEO\n\nKestrel Security, LLC\n\n"
+        "authorizes testing of Morvex Technologies, Inc.\u2019s (MT) systems\n\n"
+        "## MTI\n\n| Name | Position | Phone | E-mail |\n"
+        "| Mia Chen | XRT Team Director | 415.555.0188 | miachen@kestrelsecurity.com |\n"
+        "| Raj Patel | Senior Systems Engineer |  | <rpatel@morvex.com> |\n"
+        "<p>Jane Q. Public</p>\n<p>Manager \u2013 Information Security</p>\n"
+        "# RULES OF ENGAGEMENT\nThe rules of engagement apply.\nSUBJECT: test\n"
+        "BIOS/UEFI, NIST, CEO, QTD Toolkit\n"
+    )
+
+    def terms(self, text=ROE, llm=None):
+        return {it.term: it for it in suggest.collect_suggestions(text, set(), llm).items}
+
+    def test_org_short_form_and_initialisms(self):
+        t = self.terms()
+        for term in ("Morvex Technologies", "Morvex", "MT", "MTI", "Kestrel Security", "Kestrel"):
+            self.assertIn(term, t)
+            self.assertEqual(t[term].cat_key, "client_names")
+
+    def test_people(self):
+        t = self.terms()
+        for term in ("Dana Holt", "Lena Ward", "Mia Chen", "Raj Patel", "Jane Q. Public"):
+            self.assertIn(term, t)
+            self.assertEqual(t[term].cat_key, "people")
+        self.assertNotIn("Senior Systems Engineer", t)
+        self.assertNotIn("Team Director", t)
+
+    def test_fallback_noise_filtered(self):
+        t = self.terms()
+        for noise in ("ENGAGEMENT", "RULES", "SUBJECT", "BIOS", "UEFI", "NIST", "CEO"):
+            self.assertNotIn(noise, t)
+        self.assertIn("QTD", t)
+        self.assertEqual(t["QTD"].cat_key, "extra_terms")
+
+    def test_heuristics_added_alongside_llm(self):
+        llm = FakeLLM([{"term": "QTD Toolkit", "category": "extra", "reason": "product"}])
+        t = self.terms(llm=llm)
+        self.assertIn("QTD Toolkit", t)
+        self.assertIn("Morvex", t)
+        self.assertNotIn("QTD", t)  # no pattern fallback when the LLM answered
+
+
+class TestCleanLLMTerms(unittest.TestCase):
+    def test_gpt_oss_cell_noise_cleaned(self):
+        text = ("Morvex Technologies, Inc. HQ. Morvex UK, Morvex CN, Tech Center QLM Data, "
+                "London Datacenter, Azure \u2013 IEC (India region), Microsoft Azure, "
+                "M365 - Microsoft Teams, Kestrel XRT team, XRT, Rubrik on Prem, Rubrik, "
+                "PureStorage Flash Array, morvex.com, Tech Center\n")
+        llm = FakeLLM([
+            {"term": "Morvex Technologies, Inc.", "category": "client"},
+            {"term": "Tech Center", "category": "client"},
+            {"term": "Morvex", "category": "client"},
+            {"term": "XRT", "category": "client"},
+            {"term": "Rubrik", "category": "extra"},
+            {"term": "Morvex UK", "category": "domain"},
+            {"term": "Morvex CN", "category": "domain"},
+            {"term": "morvex.com", "category": "domain"},
+            {"term": "Tech Center QLM Data", "category": "extra"},
+            {"term": "London Datacenter", "category": "hostname"},
+            {"term": "Azure \u2013 IEC (India region)", "category": "hostname"},
+            {"term": "Microsoft Azure", "category": "extra"},
+            {"term": "M365 - Microsoft Teams", "category": "extra"},
+            {"term": "Kestrel XRT team", "category": "extra"},
+            {"term": "Rubrik on Prem", "category": "client"},
+            {"term": "PureStorage Flash Array", "category": "extra"},
+        ])
+        items = suggest.collect_suggestions(text, set(), llm, heuristics=False).items
+        terms = {it.term for it in items}
+        self.assertEqual(terms, {"Morvex", "Morvex Technologies", "Tech Center", "XRT", "Rubrik",
+                                 "PureStorage Flash Array"})
+
+
+class ProductLLM(FakeLLM):
+    def __init__(self, terms, products):
+        super().__init__(terms)
+        self.products = set(products)
+        self.sent = []
+
+    def flag_products(self, items):
+        self.sent = [it["term"] for it in items]
+        return {it["term"] for it in items if it["term"] in self.products}
+
+
+class TestProductPass(unittest.TestCase):
+    TEXT = ("Morvex Technologies, Inc. uses Rubrik and PureStorage Flash Array; "
+            "QTD Toolkit holds data. Contact Dana Holt at dholt@morvex.com\n")
+
+    def test_flags_products_and_spares_structural_and_people(self):
+        llm = ProductLLM([{"term": "Rubrik", "category": "extra"},
+                          {"term": "PureStorage Flash Array", "category": "extra"},
+                          {"term": "QTD Toolkit", "category": "extra"}],
+                         products={"Rubrik", "PureStorage Flash Array", "Morvex"})
+        res = suggest.collect_suggestions(self.TEXT, set(), llm)
+        by = {it.term: it for it in res.items}
+        self.assertTrue(by["Rubrik"].product)
+        self.assertTrue(by["PureStorage Flash Array"].product)
+        self.assertFalse(by["QTD Toolkit"].product)
+        self.assertFalse(by["Morvex"].product)        # structural client: never sent
+        self.assertNotIn("Morvex", llm.sent)
+        self.assertNotIn("Morvex Technologies", llm.sent)
+        self.assertNotIn("Dana Holt", llm.sent)     # people: never sent
+        self.assertEqual(set(res.products), {"Rubrik", "PureStorage Flash Array"})
+
+    def test_product_check_off(self):
+        llm = ProductLLM([{"term": "Rubrik", "category": "extra"}], products={"Rubrik"})
+        res = suggest.collect_suggestions(self.TEXT, set(), llm, product_check=False)
+        self.assertFalse(any(it.product for it in res.items))
+        self.assertEqual(llm.sent, [])
+
+
+class TestAliasLinks(unittest.TestCase):
+    TEXT = ("**Morvex Technologies, Inc.**\nauthorizes testing of Morvex Technologies, Inc.\u2019s (MT)"
+            " systems\n## MTI\n")
+
+    def test_links_from_initialisms(self):
+        res = suggest.collect_suggestions(self.TEXT, set(), None)
+        self.assertEqual(res.links, {"MT": "Morvex Technologies", "MTI": "Morvex Technologies"})
+
+    def test_merge_links_needs_both_ends_configured(self):
+        data = {"client_names": ["Morvex Technologies", "MT"]}
+        new = suggest.merge_links(data, {"MT": "Morvex Technologies", "MTI": "Morvex Technologies"})
+        self.assertEqual(new, {"MT": "Morvex Technologies"})
+        self.assertEqual(data["aliases"], {"MT": "Morvex Technologies"})
+        self.assertEqual(suggest.merge_links(data, {"MT": "Morvex Technologies"}), {})  # idempotent
+
+    def test_apply_to_config_writes_links_not_marker(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "c.json"
+            data, _ = suggest.apply_to_config(
+                path, {"client_names": ["Morvex Technologies", "MT", "MTI"]},
+                {"MT": "Morvex Technologies", "MTI": "Morvex Technologies"})
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["aliases"], {"MT": "Morvex Technologies", "MTI": "Morvex Technologies"})
+            self.assertNotIn("_new_links", saved)
+            self.assertEqual(len(data["_new_links"]), 2)
+
+
+class VendorLLM(ProductLLM):
+    def flag_products(self, items):
+        self.sent = [it["term"] for it in items]
+        return {t: v for t, v in self.products.items() if t in self.sent}
+
+
+class TestProductVendorGuard(unittest.TestCase):
+    def test_vendor_that_is_a_party_is_rejected(self):
+        text = ("Morvex Technologies, Inc. runs Tech Center and Rubrik backups.\n")
+        llm = VendorLLM([{"term": "Tech Center", "category": "client"},
+                         {"term": "Rubrik", "category": "extra"}], products={})
+        llm.products = {"Tech Center": "Morvex Technologies", "Rubrik": "Rubrik, Inc."}
+        res = suggest.collect_suggestions(text, set(), llm)
+        by = {it.term: it for it in res.items}
+        self.assertFalse(by["Tech Center"].product)
+        self.assertTrue(by["Rubrik"].product)
 
 
 class TestInteractiveReview(unittest.TestCase):
@@ -135,6 +309,21 @@ class TestInteractiveReview(unittest.TestCase):
     def test_recategorize(self):
         accepted, _ = self._run(["c", "6", "q"])  # send Globex to allow
         self.assertEqual(accepted.get("allow"), ["Globex"])
+
+    def test_product_defaults_to_no_and_all_skips_it(self):
+        items = [suggest.SuggestItem("Rubrik", "extra", "extra_terms", "llm", 1, "x", product=True),
+                 suggest.SuggestItem("Globex", "client", "client_names", "co", 1, "y"),
+                 suggest.SuggestItem("Azure", "extra", "extra_terms", "llm", 1, "z", product=True),
+                 suggest.SuggestItem("zeus", "extra", "extra_terms", "proj", 1, "w")]
+        answers = iter(["\n", "a"])
+        out = []
+        accepted = suggest.interactive_review(items, out.append, lambda p: (out.append(p), next(answers))[1])
+        self.assertEqual(accepted, {"client_names": ["Globex"], "extra_terms": ["zeus"]})
+        self.assertTrue(any("[N]o" in line for line in out))
+
+    def test_recategorize_person(self):
+        accepted, _ = self._run(["c", "7", "q"])
+        self.assertEqual(accepted.get("people"), ["Globex"])
 
     def test_quit_immediately(self):
         accepted, _ = self._run(["q"])

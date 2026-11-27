@@ -102,13 +102,43 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(back, text)
 
     def test_idempotent_with_same_vault(self):
-        text = "host 10.0.0.1 and user ACME\\jsmith"
+        text = "host fs01.acme.com and user ACME\\jsmith"
         cfg = Config(); cfg.llm_enabled = False
         v = Vault()
         once = redact(text, v, cfg, None)
         twice = redact(once.text, v, cfg, None)
         self.assertEqual(once.text, twice.text)
         self.assertEqual(twice.num_replacements, 0)
+
+    def test_alias_placeholders_follow_the_linked_name(self):
+        cfg = Config(client_names=["Morvex", "Morvex Technologies", "MT", "MTI"],
+                     aliases={"MT": "Morvex Technologies", "MTI": "Morvex Technologies"})
+        cfg.llm_enabled = False
+        v = Vault()
+        text = "Morvex Technologies, Inc. (MT) and MTI; mt; Morvex HQ"
+        res = redact(text, v, cfg, None)
+        self.assertEqual(res.text, "Client1 Technologies, Inc. (C1T) and C1TI; c1t; Client1 HQ")
+        self.assertEqual(unredact(res.text, v)[0], text)
+
+    def test_alias_seen_before_its_target(self):
+        cfg = Config(client_names=["Globex Industries", "GI"], aliases={"GI": "Globex Industries"})
+        cfg.llm_enabled = False
+        v = Vault()
+        res = redact("GI first, then Globex Industries", v, cfg, None)
+        self.assertEqual(res.text, "C1 first, then Client1")
+        self.assertEqual(unredact(res.text, v)[0], "GI first, then Globex Industries")
+
+    def test_real_ip_that_looks_like_a_placeholder_is_still_redacted(self):
+        # IP placeholders are not protected: a real 10.200.x address in a later
+        # file must not leak or reverse to someone else's original.
+        cfg = Config(); cfg.llm_enabled = False
+        v = Vault()
+        first = redact("host 10.1.1.1 up", v, cfg, None)
+        ph = first.text.split()[1]
+        second = redact(f"pivot via {ph}", v, cfg, None)
+        self.assertNotIn(ph, second.text)
+        back, _ = unredact(second.text, v)
+        self.assertEqual(back, f"pivot via {ph}")
 
     def test_subdomain_host_label_redacted(self):
         text = "DC01.acme-corp.com and mail.acme-corp.com"

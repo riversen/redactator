@@ -32,7 +32,7 @@ echo
 # Those placeholders reverse back to the real values from the vault.
 cat > "$WORK/llmresult.md" <<'MD'
 # Analysis
-Host host01.client1.example (10.200.0.1) exposes SMB. The account user1
+Host host01.domain1.example (10.200.5.23) exposes SMB. The account user1
 and the dumped hash for user2 should be rotated. Pivot risk via HOST03.
 MD
 

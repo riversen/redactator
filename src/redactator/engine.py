@@ -23,9 +23,9 @@ from dataclasses import dataclass
 from . import detectors
 from .ansi import ansi_spans
 from .config import Config
-from .constants import GENERIC_SUBDOMAINS, MULTI_SUFFIXES
+from .constants import GENERIC_ORG_WORDS, GENERIC_SUBDOMAINS, MULTI_SUFFIXES
 from .detectors import LLM_PRIORITY, Match
-from .vault import Vault
+from .vault import IP_CATEGORIES, Vault, recase
 
 _SENTINEL = "\x00"
 
@@ -37,6 +37,7 @@ class RedactionResult:
     categories: dict[str, int]
     llm_used: bool = False
     llm_error: str | None = None
+    llm_skipped: int = 0          # candidates over llm.max_candidates, not asked
 
 
 # ---------------------------------------------------------------------------
@@ -156,9 +157,83 @@ def _domain_placeholder(vault: Vault, token: str) -> str:
     return vault.register_alias(token, ".".join(labels + [regph]), "domain")
 
 
-def _placeholder_for(vault: Vault, m: Match) -> str:
+def _related_text(vault: Vault, text: str, config) -> str | None:
+    """'Morvex Technologies' -> 'Client1 Technologies' when 'Morvex' is also a
+    configured client name and the extra words are generic corporate words.
+
+    Keeps one organisation recognisable as one entity to the reader while the
+    placeholder stays unique (so it still reverses exactly).
+    """
+    if config is None:
+        return None
+    words = text.split()
+    if len(words) < 2:
+        return None
+    best = None
+    for term in getattr(config, "client_names", []) or []:
+        tw = term.split()
+        if not tw or len(tw) >= len(words):
+            continue
+        if [w.casefold() for w in words[:len(tw)]] != [w.casefold() for w in tw]:
+            continue
+        rest = words[len(tw):]
+        if all(w.strip(",").casefold() in GENERIC_ORG_WORDS for w in rest):
+            if best is None or len(tw) > best:
+                best = len(tw)
+    if best is None:
+        return None
+    base = vault.get_or_create(" ".join(words[:best]), "client")
+    return vault.register_alias(text, " ".join([base] + words[best:]), "client")
+
+
+def _related_client_placeholder(vault: Vault, m: Match, config) -> str | None:
+    if m.source != "config" or m.category != "client":
+        return None
+    return _related_text(vault, m.text, config)
+
+
+def _abbreviate(placeholder: str) -> str:
+    """'Client1 Technologies' -> 'C1T' (numbered words keep their number)."""
+    parts = []
+    for w in placeholder.split():
+        w = w.strip(",.")
+        m = re.fullmatch(r"([A-Za-z]+?)(\d+)", w)
+        if m:
+            parts.append(m.group(1)[0].upper() + m.group(2))
+        elif w and w[0].isalnum():
+            parts.append(w[0].upper())
+    return "".join(parts)
+
+
+def _alias_placeholder(vault: Vault, m: Match, config) -> str | None:
+    """Config "aliases": an abbreviation gets a placeholder built from the
+    placeholder of the name it abbreviates: MT -> C1T, MTI -> C1TI when
+    "Morvex Technologies" is Client1 Technologies."""
+    aliases = getattr(config, "aliases", None) if config is not None else None
+    if not aliases or m.source != "config" or m.category != "client":
+        return None
+    target = {k.casefold(): v for k, v in aliases.items()}.get(m.text.casefold())
+    if not target or target.casefold() == m.text.casefold():
+        return None
+    base = (vault.lookup(target, "client") or _related_text(vault, target, config)
+            or vault.get_or_create(target, "client"))
+    abbr = _abbreviate(base)
+    initials = "".join(w[0] for w in target.split() if w[:1].isalpha()).upper()
+    alias_up = m.text.upper()
+    if initials and alias_up.startswith(initials) and len(alias_up) > len(initials):
+        abbr += alias_up[len(initials):]          # MTI: C1T + I
+    return vault.register_alias(m.text, recase(abbr, m.text), "client")
+
+
+def _placeholder_for(vault: Vault, m: Match, config=None) -> str:
     if m.category == "domain":
         return _domain_placeholder(vault, m.text)
+    known = vault.lookup(m.text, m.category)
+    if known is not None:
+        return known
+    derived = _alias_placeholder(vault, m, config) or _related_client_placeholder(vault, m, config)
+    if derived is not None:
+        return derived
     return vault.get_or_create(m.text, m.category)
 
 
@@ -185,13 +260,51 @@ def _line_context(text: str, span: tuple[int, int]) -> str:
     return text[ls:le].replace(_SENTINEL, "")
 
 
+# Placeholder boundaries: not glued to a letter or digit. Underscore counts as
+# a boundary so "Client1_prod" (from "Globex_prod") still reverses.
+_LB = r"(?<![^\W_])"
+_RB = r"(?![^\W_])"
+
+
+def _placeholder_regex(phs: list[str]):
+    alt = "|".join(re.escape(p) for p in sorted(phs, key=len, reverse=True))
+    return re.compile(r"%s(?:%s)%s" % (_LB, alt, _RB), re.DOTALL)
+
+
 def _placeholder_spans(text: str, vault: Vault) -> list[tuple[int, int]]:
-    phs = vault.placeholders()
+    """Spans of existing placeholders, kept as-is when re-redacting text.
+
+    IP placeholders are deliberately NOT protected: real client addresses can
+    look exactly like them (10.200.x.x), and leaking a real value is worse than
+    re-mapping an already-redacted one.
+    """
+    phs = vault.placeholders(exclude=IP_CATEGORIES)
     if not phs:
         return []
-    alt = "|".join(re.escape(p) for p in sorted(phs, key=len, reverse=True))
-    rx = re.compile(r"(?<!\w)(?:%s)(?!\w)" % alt, re.DOTALL)
-    return [(m.start(), m.end()) for m in rx.finditer(text)]
+    return [(m.start(), m.end()) for m in _placeholder_regex(phs).finditer(text)]
+
+
+def _ip_sort_key(m: Match):
+    if m.category.endswith("_cidr"):
+        try:
+            return (0, int(m.text.rsplit("/", 1)[1]))
+        except ValueError:
+            return (0, 999)
+    return (1, 0)
+
+
+def _premap_ips(vault: Vault, chosen: list[Match]) -> None:
+    """Register every IP/CIDR before rewriting, widest network first.
+
+    Doing this up front lets the allocator steer clear of all originals in the
+    text and lets subnets nest inside the networks that contain them.
+    """
+    ips = [m for m in chosen if m.category in IP_CATEGORIES]
+    if not ips:
+        return
+    vault.note_originals(m.text for m in ips)
+    for m in sorted(ips, key=_ip_sort_key):
+        vault.get_or_create(m.text, m.category)
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +320,7 @@ def redact(text: str, vault: Vault, config: Config, llm=None) -> RedactionResult
 
     llm_used = False
     llm_error = None
+    llm_skipped = 0
     if config.llm_enabled and llm is not None:
         taken = [(m.start, m.end) for m in chosen] + protected.spans()
         cands = detectors.llm_candidates(work, taken, config, aggressive=config.llm_aggressive)
@@ -219,6 +333,7 @@ def redact(text: str, vault: Vault, config: Config, llm=None) -> RedactionResult
                     to_ask.append(tok)
                 else:
                     decided[tok] = cached
+            llm_skipped = max(0, len(to_ask) - config.llm_max_candidates)
             to_ask = to_ask[: config.llm_max_candidates]
             if to_ask:
                 items = [{"token": t, "context": _line_context(work, cands[t][0])} for t in to_ask]
@@ -237,6 +352,7 @@ def redact(text: str, vault: Vault, config: Config, llm=None) -> RedactionResult
             if extra:
                 chosen = _select(matches + extra, protected)
 
+    _premap_ips(vault, chosen)
     chosen.sort(key=lambda m: m.start)
     out: list[str] = []
     last = 0
@@ -248,42 +364,69 @@ def redact(text: str, vault: Vault, config: Config, llm=None) -> RedactionResult
         oe_ = to_orig(m.end - 1) + 1
         if os_ < last:
             continue  # safety: never emit overlapping replacements
-        ph = _placeholder_for(vault, m)
+        ph = _placeholder_for(vault, m, config)
         out.append(text[last:os_])
         out.append(ph)
         last = oe_
         counts[m.category] = counts.get(m.category, 0) + 1
     out.append(text[last:])
-    return RedactionResult("".join(out), sum(counts.values()), dict(sorted(counts.items())), llm_used, llm_error)
+    return RedactionResult("".join(out), sum(counts.values()), dict(sorted(counts.items())), llm_used, llm_error,
+                           llm_skipped)
+
+
+def _ip_candidates(work: str):
+    """IPv4/IPv6 addresses and CIDRs anywhere in *work* (for reverse mapping)."""
+    rxs = (detectors.RE_IPV4_CIDR, detectors.RE_IPV4, detectors.RE_IPV6_CIDR, detectors.RE_IPV6)
+    for rx in rxs:
+        for m in rx.finditer(work):
+            if rx in (detectors.RE_IPV6, detectors.RE_IPV6_CIDR) and ":" not in m.group(0):
+                continue
+            yield m.start(), m.end(), m.group(0)
 
 
 def unredact(text: str, vault: Vault) -> tuple[str, int]:
+    """Replace placeholders with originals.
+
+    Besides exact placeholders, any address or CIDR inside a placeholder
+    network block is mapped back too, so hosts and subranges an LLM proposes
+    (10.200.1.62, 10.200.1.0/25) come back as real, in-scope values.
+    """
     phs = vault.placeholders()
     if not phs:
         return text, 0
-    # ANSI-aware, mirroring redact: match placeholders on a stripped view so a
-    # placeholder glued to a colour code still reverses, then rebuild from the
-    # original bytes so escapes survive.
+    # ANSI-aware, mirroring redact: match on a stripped view so a placeholder
+    # glued to a colour code still reverses, then rebuild from the original
+    # bytes so escapes survive.
     work, segmap = _clean_and_map(text)
     to_orig = _translator(segmap)
-    alt = "|".join(re.escape(p) for p in sorted(phs, key=len, reverse=True))
-    rx = re.compile(r"(?<!\w)(?:%s)(?!\w)" % alt, re.DOTALL)
-    out: list[str] = []
-    last = 0
-    count = 0
-    for m in rx.finditer(work):
-        if _SENTINEL in m.group(0):
-            continue
+
+    cands: list[tuple[int, int, int, str]] = []  # (start, end, rank, replacement)
+    for m in _placeholder_regex(phs).finditer(work):
         original = vault.original_for(m.group(0))
-        if original is None:
+        if original is not None:
+            cands.append((m.start(), m.end(), 0, original))
+    if vault.networks.maps:
+        for s, e, tok in _ip_candidates(work):
+            real = vault.networks.reverse(tok)
+            if real is not None:
+                cands.append((s, e, 1, real))
+    # longest span wins; exact placeholders beat derived reversals on ties
+    cands.sort(key=lambda c: (c[0], -(c[1] - c[0]), c[2]))
+
+    out: list[str] = []
+    last = 0      # end of the last replacement, original-text offsets
+    last_w = 0    # same, stripped-view offsets
+    count = 0
+    for s, e, _rank, original in cands:
+        if s < last_w or _SENTINEL in work[s:e]:
             continue
-        os_ = to_orig(m.start())
-        oe_ = to_orig(m.end() - 1) + 1
+        os_ = to_orig(s)
+        oe_ = to_orig(e - 1) + 1
         if os_ < last:
             continue
         out.append(text[last:os_])
         out.append(original)
-        last = oe_
+        last, last_w = oe_, e
         count += 1
     out.append(text[last:])
     return "".join(out), count
